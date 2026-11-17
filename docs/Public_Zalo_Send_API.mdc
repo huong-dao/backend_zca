@@ -17,7 +17,11 @@ Tài liệu dành cho bên tích hợp. Endpoint **không dùng JWT**; xác th�
 
 ## Điều hướng (số vs tên nhóm)
 
-- Nếu `target` **là số VN hợp lệ** → gửi **tin nhắn cá nhân (DM)**; hệ thống chọn một cặp **master/child** toàn cục (child có `groupCount` thấp nhất, còn lại tương tự nội bộ) và dùng **session của tài khoản child** để gửi.
+- Nếu `target` **là số VN hợp lệ** → gửi **tin nhắn cá nhân (DM)** bằng **session của một child** đang `ACTIVE` và đang đăng nhập Zalo (QR). Cách chọn child:
+  1. Số đã từng được nhắn thành công → dùng lại **child đã gửi gần nhất cho số đó** (giữ cuộc trò chuyện liền mạch), nếu child đó còn đăng nhập.
+  2. Số mới, hoặc child cũ không đăng nhập → chọn child có **lần gửi DM thành công cũ nhất** (chia đều; child chưa gửi lần nào được ưu tiên). Sau đó child này trở thành child cố định của số đó.
+  3. Không còn bước đảm bảo bạn bè master–child và không dùng `groupCount` cho DM.
+  Các request cùng số được xử lý tuần tự; các request đồng thời tới số khác nhau vẫn được chia đều (cơ chế khoá trong process, chưa dùng khoá liên instance).
 - Ngược lại → coi `target` là **tên nhóm**: tìm `ZaloGroup` theo `groupName` chính xác, lấy **một master** duy nhất của nhóm (`isMaster = true`), chọn **child** phù hợp, đảm bảo quan hệ bạn bè + thêm child vào nhóm theo quy tắc automation, rồi gửi bằng **session child**. **Ưu tiên child đã map trong nhóm và đang có session Zalo (QR)**; nếu mọi child trong nhóm đều offline, hệ thống **tự chọn child online khác** của cùng master, **mời vào nhóm** rồi gửi (không tự gỡ child khỏi nhóm). Trước khi mời, hệ thống **thử map `group_zalo_id` phía child** nếu child đã ở trong nhóm trên Zalo; khi mời dùng `addUserToGroup`, fallback `inviteUserToGroups` nếu cần. **ID nhóm Zalo (`group_zalo_id`) dùng khi gửi** được lấy ưu tiên từ bản ghi `zalo_account_groups` của **child** được chọn (giống `POST /messages/send`); nếu chưa có thì dùng bản ghi của **master**.
 
 (Trùng tên nhóm: hiện không xử lý; so khớp theo tên chính xác.)
@@ -37,9 +41,9 @@ Mọi phản hồi từ endpoint này dùng **HTTP 200**. Kết quả nghiệp v
 ```
 
 - **`message`**: luôn có, tiếng Việt — mô tả nghĩa của mã; sau dấu `—` (nếu có) là chi tiết bổ sung (lỗi Zalo, tên nhóm, v.v.).
-- `code === 0` → thành công; `data` thường có `result`, `messages` (bản ghi DB), trường lặp tên `message` trong `data` là bản ghi message đầu tiên (khác với `message` ngoài cùng ở response).
+- `code === 0` → thành công; với DM, `data.sentBy` = `{ id, name }` của child đã gửi; `data` thường có `result`, `messages` (bản ghi DB), trường lặp tên `message` trong `data` là bản ghi message đầu tiên (khác với `message` ngoài cùng ở response).
 - `code !== 0` → thất bại; đọc `message` để biết lý do.
-- Cấu hình `configurations.message_interval` (phút) áp dụng giống `POST /messages/send`. Với **DM (số điện thoại)**, hệ thống đếm theo cùng tài khoản child gửi + **cùng số** (`Message.peerPhone` lưu khi gửi thành công) để chống spam. Thiếu/invalid cấu hình: `code` 2. Vi phạm khoảng cách: `code` 14.
+- Cấu hình `configurations.message_interval` (phút) áp dụng giống `POST /messages/send`. Với **DM (số điện thoại)**, hệ thống tính theo **cùng số** (tin `SENT` gần nhất có `Message.peerPhone` = số đó, bất kể child nào gửi) để chống spam; vi phạm thì **không** đổi sang child khác để né. Response `code` 14 có thêm `data.retryAfterSeconds`. Thiếu/invalid cấu hình: `code` 2. Vi phạm khoảng cách: `code` 14.
 
 ## Bảng `code`
 
@@ -55,11 +59,11 @@ Mọi phản hồi từ endpoint này dùng **HTTP 200**. Kết quả nghiệp v
 | 7 | Không có tài khoản child dùng được |
 | 8 | Child inactive hoặc không gắn Zalo |
 | 9 | Không có session Zalo (child) |
-| 10 | Thiết lập bạn bè master–child thất bại |
+| 10 | Thiết lập bạn bè master–child thất bại (chỉ nhánh nhóm) |
 | 11 | Thêm child vào nhóm thất bại (nhánh nhóm) |
 | 12 | `findUser` thất bại (DM) |
 | 13 | Gửi qua Zalo thất bại |
-| 14 | Gửi quá sớm so với cấu hình `message_interval` (cùng child + cùng nhóm hoặc cùng số DM) — xem `message` |
+| 14 | Gửi quá sớm so với cấu hình `message_interval` (cùng child + cùng nhóm, hoặc cùng số DM bất kể child) — xem `message` |
 | 99 | Lỗi nội bộ chưa phân loại |
 
 ## Ví dụ tối giản (curl)

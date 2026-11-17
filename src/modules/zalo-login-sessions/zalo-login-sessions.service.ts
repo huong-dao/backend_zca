@@ -170,6 +170,26 @@ export class ZaloLoginSessionsService {
   }
 
   /**
+   * Map `zaloUid -> sessionId` cho các uid đã có session (truy vấn nhẹ, không giải mã credentials).
+   */
+  async findSessionIdsByZaloUids(
+    zaloUids: string[],
+  ): Promise<Map<string, string>> {
+    const out = new Map<string, string>();
+    if (zaloUids.length === 0) {
+      return out;
+    }
+    const rows = await this.prisma.zaloLoginSession.findMany({
+      where: { zaloUid: { in: zaloUids } },
+      select: { id: true, zaloUid: true },
+    });
+    for (const r of rows) {
+      out.set(r.zaloUid, r.id);
+    }
+    return out;
+  }
+
+  /**
    * Latest stored session for this app user and Zalo uid (e.g. child `zalo_accounts.zalo_id`
    * matching `zalo_login_sessions.zalo_uid`).
    */

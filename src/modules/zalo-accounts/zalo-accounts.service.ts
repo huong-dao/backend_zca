@@ -470,6 +470,34 @@ export class ZaloAccountsService {
   }
 
   /**
+   * Public DM: mọi child `ACTIVE` (có `zaloId`, chưa xoá) thuộc ít nhất một master `ACTIVE`.
+   * Không sắp xếp theo `groupCount`; việc chọn child do caller quyết định.
+   */
+  async listActiveChildrenForPublicDm() {
+    return this.prismaService.zaloAccount.findMany({
+      where: {
+        isDeleted: false,
+        isMaster: false,
+        status: 'ACTIVE',
+        zaloId: { not: null },
+        masters: {
+          some: {
+            master: { isMaster: true, isDeleted: false, status: 'ACTIVE' },
+          },
+        },
+      },
+      select: {
+        id: true,
+        zaloId: true,
+        phone: true,
+        name: true,
+        status: true,
+      },
+      orderBy: { id: 'asc' },
+    });
+  }
+
+  /**
    * For DM (no group): one child+master pair with globally lowest `groupCount` (tie-breaker `id`).
    */
   async findChildAndMasterForPublicDm() {

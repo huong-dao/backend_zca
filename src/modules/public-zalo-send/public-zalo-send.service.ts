@@ -1,6 +1,7 @@
 import { Injectable, Logger } from '@nestjs/common';
 import type { Express } from 'express';
 import { ThreadType } from 'zca-js';
+import { KeyedMutex } from '../../common/utils/keyed-mutex.util';
 import { PrismaService } from '../../database/prisma/prisma.service';
 import {
   buildAttachmentContentForDb,
@@ -35,6 +36,9 @@ import {
 @Injectable()
 export class PublicZaloSendService {
   private readonly logger = new Logger(PublicZaloSendService.name);
+  private readonly dmMutex = new KeyedMutex();
+  /** childId → thời điểm giữ chỗ (request DM đang gửi) để chia đều khi chạy đồng thời. */
+  private readonly dmInFlight = new Map<string, number>();
 
   constructor(
     private readonly apiKeys: ApiKeysService,
@@ -67,12 +71,13 @@ export class PublicZaloSendService {
     code: PublicZaloSendCodeValue,
     detail?: string,
     savedMedia: SavedMediaFile[] = [],
+    data?: Record<string, unknown>,
   ): Promise<{
     code: PublicZaloSendCodeValue;
     message: string;
     data?: Record<string, unknown>;
   }> {
-    const response = this.msg(code, detail);
+    const response = this.msg(code, detail, data);
     const failedId = await logFailedMessage(this.prisma, {
       ...base,
       failureReason: response.message,
@@ -184,121 +189,197 @@ export class PublicZaloSendService {
     const savedMedia = fileList.length
       ? await saveMulterFilesToStorage(fileList)
       : [];
-    const pair = await this.zaloAccounts.findChildAndMasterForPublicDm();
-    if (!pair) {
-      return this.msg(7, 'Chưa có cặp tài khoản master/child sẵn sàng cho kênh DM công khai.');
-    }
-    const { master } = pair;
-    const dmCandidates = await this.zaloAccounts.listChildZaloWithMinGroupForMaster(
-      master.id,
+    // Tuần tự hoá theo số điện thoại: hai request cùng số không vượt qua kiểm tra thời gian chờ cùng lúc.
+    return this.dmMutex.run(`phone:${normalizedPhone}`, () =>
+      this.sendDmLocked(
+        normalizedPhone,
+        textPart,
+        fileList,
+        contentForDb,
+        savedMedia,
+      ),
     );
-    const picked = await this.pickChildWithSession(dmCandidates);
-    if (!picked) {
-      if (dmCandidates.length === 0) {
-        return this.msg(7, 'Chưa có cặp tài khoản master/child sẵn sàng cho kênh DM công khai.');
-      }
-      const failureBaseNoSession: Omit<LogFailedMessageInput, 'failureReason'> = {
-        senderId: dmCandidates[0]!.id,
+  }
+
+  private async sendDmLocked(
+    normalizedPhone: string,
+    textPart: string,
+    fileList: Express.Multer.File[],
+    contentForDb: string,
+    savedMedia: SavedMediaFile[],
+  ) {
+    const children = await this.zaloAccounts.listActiveChildrenForPublicDm();
+    if (children.length === 0) {
+      return this.msg(7, 'Chưa có tài khoản child active nào sẵn sàng cho kênh DM công khai.');
+    }
+
+    const sessionByZaloUid =
+      await this.zaloLoginSessions.findSessionIdsByZaloUids(
+        children.map((c) => c.zaloId!.trim()),
+      );
+    const online = children.filter((c) =>
+      sessionByZaloUid.has(c.zaloId!.trim()),
+    );
+
+    // Tin DM thành công gần nhất tới số này (bất kể child) — dùng cho sticky và thời gian chờ.
+    const lastToPeer = await this.prisma.message.findFirst({
+      where: {
         groupId: null,
         peerPhone: normalizedPhone,
-        content: contentForDb,
-        uidFrom: dmCandidates[0]!.zaloId?.trim() || null,
-      };
-      return this.failWithLog(
-        failureBaseNoSession,
-        9,
-        'Không có tài khoản child nào đang đăng nhập Zalo (QR) để gửi DM.',
-        savedMedia,
-      );
-    }
-    const { child, sessionId } = picked;
-    const failureBase: Omit<LogFailedMessageInput, 'failureReason'> = {
+        status: 'SENT',
+      },
+      orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
+      select: {
+        senderId: true,
+        sentAt: true,
+        createdAt: true,
+        sender: { select: { name: true } },
+      },
+    });
+
+    const failureBaseFor = (child: {
+      id: string;
+      zaloId: string | null;
+    }): Omit<LogFailedMessageInput, 'failureReason'> => ({
       senderId: child.id,
       groupId: null,
       peerPhone: normalizedPhone,
       content: contentForDb,
       uidFrom: child.zaloId?.trim() || null,
-    };
-    if (child.status !== 'ACTIVE' || !child.zaloId) {
-      return this.failWithLog(
-        failureBase,
-        8,
-        'Tài khoản child tự chọn chưa active hoặc thiếu zalo_id.',
-        savedMedia,
-      );
-    }
-
-    // Giới hạn tần suất: theo cùng child + cùng peerPhone lưu trong bản ghi Message (có thể gọi sớm, không cần session)
-    const intervalDm = await this.checkMessageIntervalForDm({
-      childId: child.id,
-      childName: child.name,
-      peerPhone: normalizedPhone,
     });
-    if (intervalDm) {
+
+    const interval = await this.checkMessageIntervalForDm({
+      peerPhone: normalizedPhone,
+      last: lastToPeer
+        ? {
+            at: lastToPeer.sentAt ?? lastToPeer.createdAt,
+            senderName: lastToPeer.sender?.name ?? null,
+          }
+        : null,
+    });
+    if (interval) {
+      const logSender =
+        children.find((c) => c.id === lastToPeer?.senderId) ?? children[0]!;
       return this.failWithLog(
-        failureBase,
-        intervalDm.code,
-        intervalDm.detail,
+        failureBaseFor(logSender),
+        interval.code,
+        interval.detail,
+        savedMedia,
+        'retryAfterSeconds' in interval
+          ? { retryAfterSeconds: interval.retryAfterSeconds }
+          : undefined,
+      );
+    }
+
+    if (online.length === 0) {
+      return this.failWithLog(
+        failureBaseFor(children[0]!),
+        9,
+        'Không có tài khoản child nào đang đăng nhập Zalo (QR) để gửi DM.',
         savedMedia,
       );
     }
 
-    try {
-      await this.zaloAccounts.ensureMasterChildFriendshipForAutomation(
-        master.id,
-        child.id,
-      );
-    } catch (e) {
-      return this.failWithLog(
-        failureBase,
-        10,
-        e instanceof Error
-          ? e.message
-          : 'Không đảm bảo được tình bạn master–child trên Zalo.',
-        savedMedia,
-      );
+    // Ưu tiên child đã nhắn gần nhất cho số này (giữ cuộc trò chuyện liền mạch), nếu còn đăng nhập.
+    let child = lastToPeer
+      ? online.find((c) => c.id === lastToPeer.senderId)
+      : undefined;
+    let reserved = false;
+    if (!child) {
+      child = await this.pickLeastRecentlyUsedDmChild(online);
+      reserved = true;
     }
 
-    let peerUid: string;
     try {
-      const { user } = await this.zaloActions.findUser({
-        sessionId,
-        phoneNumber: normalizedPhone,
-      });
-      const u = user as { uid?: string } | undefined;
-      const raw = u?.uid;
-      peerUid = raw != null ? String(raw).trim() : '';
-      if (!peerUid) {
-        return this.failWithLog(
+      const sessionId = sessionByZaloUid.get(child.zaloId!.trim())!;
+      const failureBase = failureBaseFor(child);
+
+      let peerUid: string;
+      try {
+        const { user } = await this.zaloActions.findUser({
+          sessionId,
+          phoneNumber: normalizedPhone,
+        });
+        const u = user as { uid?: string } | undefined;
+        const raw = u?.uid;
+        peerUid = raw != null ? String(raw).trim() : '';
+        if (!peerUid) {
+          return await this.failWithLog(
+            failureBase,
+            12,
+            'Không thấy tài khoản Zalo tương ứng với số điện thoại.',
+            savedMedia,
+          );
+        }
+      } catch (e) {
+        return await this.failWithLog(
           failureBase,
           12,
-          'Không thấy tài khoản Zalo tương ứng với số điện thoại.',
+          e instanceof Error
+            ? e.message
+            : 'Gọi findUser theo số thất bại (kiểm tra số, session).',
           savedMedia,
         );
       }
-    } catch (e) {
-      return this.failWithLog(
-        failureBase,
-        12,
-        e instanceof Error
-          ? e.message
-          : 'Gọi findUser theo số thất bại (kiểm tra số, session).',
-        savedMedia,
-      );
-    }
 
-    return this.runSendAndPersist({
-      sessionId,
-      threadId: peerUid,
-      threadType: ThreadType.User,
-      textPart,
-      fileList,
-      senderId: child.id,
-      groupId: null,
-      peerPhone: normalizedPhone,
-      zaloUid: child.zaloId.trim(),
-      contentForDb,
-      savedMedia,
+      const res = await this.runSendAndPersist({
+        sessionId,
+        threadId: peerUid,
+        threadType: ThreadType.User,
+        textPart,
+        fileList,
+        senderId: child.id,
+        groupId: null,
+        peerPhone: normalizedPhone,
+        zaloUid: child.zaloId!.trim(),
+        contentForDb,
+        savedMedia,
+      });
+      if (res.code === 0 && res.data) {
+        res.data.sentBy = { id: child.id, name: child.name };
+      }
+      return res;
+    } finally {
+      if (reserved) {
+        this.dmInFlight.delete(child.id);
+      }
+    }
+  }
+
+  /**
+   * Chọn child có lần gửi DM thành công gần nhất cũ nhất (chưa gửi lần nào → ưu tiên trước).
+   * Child đang được giữ chỗ cho request khác (đang gửi) được tính như vừa gửi, để các request
+   * đồng thời vẫn chia đều thay vì cùng chọn một child.
+   */
+  private async pickLeastRecentlyUsedDmChild<T extends { id: string }>(
+    online: T[],
+  ): Promise<T> {
+    return this.dmMutex.run('dm-pick', async () => {
+      const rows = await this.prisma.message.groupBy({
+        by: ['senderId'],
+        where: {
+          senderId: { in: online.map((c) => c.id) },
+          groupId: null,
+          peerPhone: { not: null },
+          status: 'SENT',
+        },
+        _max: { createdAt: true },
+      });
+      const lastSent = new Map<string, number>();
+      for (const r of rows) {
+        if (r._max.createdAt) {
+          lastSent.set(r.senderId, r._max.createdAt.getTime());
+        }
+      }
+      const score = (id: string) =>
+        Math.max(lastSent.get(id) ?? 0, this.dmInFlight.get(id) ?? 0);
+      const sorted = [...online].sort(
+        (a, b) =>
+          score(a.id) - score(b.id) || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0),
+      );
+      const chosen = sorted[0]!;
+      this.dmInFlight.set(chosen.id, Date.now());
+      return chosen;
     });
   }
 
@@ -670,14 +751,20 @@ export class PublicZaloSendService {
     };
   }
 
-  /** Cùng `message_interval`, áp dụng cho DM: cùng child + `peer_phone` (tin mới nhất). */
+  /**
+   * Cùng `message_interval`, áp dụng cho DM theo **số điện thoại** (tin `SENT` gần nhất tới số đó,
+   * bất kể child nào gửi).
+   */
   private async checkMessageIntervalForDm(args: {
-    childId: string;
-    childName: string | null;
     peerPhone: string;
+    last: { at: Date; senderName: string | null } | null;
   }): Promise<
     | { code: typeof PublicZaloSendCode.VALIDATION; detail: string }
-    | { code: typeof PublicZaloSendCode.MESSAGE_INTERVAL_NOT_ELAPSED; detail: string }
+    | {
+        code: typeof PublicZaloSendCode.MESSAGE_INTERVAL_NOT_ELAPSED;
+        detail: string;
+        retryAfterSeconds: number;
+      }
     | null
   > {
     let intervalMinutes: number;
@@ -692,29 +779,15 @@ export class PublicZaloSendService {
             : 'Cấu hình message_interval thiếu hoặc không hợp lệ.',
       };
     }
-    if (intervalMinutes <= 0) {
+    if (intervalMinutes <= 0 || !args.last) {
       return null;
     }
-    const lastMessage = await this.prisma.message.findFirst({
-      where: {
-        senderId: args.childId,
-        groupId: null,
-        peerPhone: args.peerPhone,
-        status: 'SENT',
-      },
-      orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
-      select: { sentAt: true, createdAt: true },
-    });
-    if (!lastMessage) {
-      return null;
-    }
-    const lastAt = lastMessage.sentAt ?? lastMessage.createdAt;
     const intervalMs = intervalMinutes * 60_000;
-    const elapsed = Date.now() - lastAt.getTime();
+    const elapsed = Date.now() - args.last.at.getTime();
     if (elapsed >= intervalMs) {
       return null;
     }
-    const childName = args.childName?.trim() || 'Tài khoản này';
+    const childName = args.last.senderName?.trim() || 'Tài khoản này';
     const remainingMs = intervalMs - elapsed;
     const waitMinutes = Math.max(1, Math.ceil(remainingMs / 60_000));
     const agoMinutes = Math.floor(elapsed / 60_000);
@@ -723,6 +796,7 @@ export class PublicZaloSendService {
     return {
       code: PublicZaloSendCode.MESSAGE_INTERVAL_NOT_ELAPSED,
       detail: `${childName} vừa gửi tin nhắn tới số ${args.peerPhone} cách đây ${agoLabel}, bạn cần chờ thêm ${waitMinutes} phút nữa để gửi tin nhắn tiếp theo tới số này`,
+      retryAfterSeconds: Math.ceil(remainingMs / 1000),
     };
   }
 }
