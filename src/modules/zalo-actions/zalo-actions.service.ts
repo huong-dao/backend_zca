@@ -149,10 +149,11 @@ export class ZaloActionsService {
          */
         const preSelfEchoes: unknown[] = [];
         const preHandler = (raw: unknown) => {
-          ZaloActionsService.pushIfSelfGroupEcho(
+          ZaloActionsService.pushIfSelfEcho(
             preSelfEchoes,
             raw,
             threadZaloId,
+            threadType,
             64,
           );
         };
@@ -269,11 +270,12 @@ export class ZaloActionsService {
     return false;
   }
 
-  /** Append to `out` if `raw` is a self group message for `threadId` (cap length). */
-  private static pushIfSelfGroupEcho(
+  /** Append to `out` if `raw` is a self message (group or DM) for `threadId` (cap length). */
+  private static pushIfSelfEcho(
     out: unknown[],
     raw: unknown,
     threadId: string,
+    threadType: ThreadType,
     max: number,
   ): void {
     if (out.length >= max) {
@@ -283,7 +285,7 @@ export class ZaloActionsService {
       return;
     }
     const m = raw as Record<string, unknown>;
-    if (m.type !== ThreadType.Group) {
+    if (m.type !== threadType) {
       return;
     }
     if (String(m.threadId ?? '') !== String(threadId)) {
@@ -303,6 +305,7 @@ export class ZaloActionsService {
   private static tryMatchSelfEchoToPendingBubbles(
     raw: unknown,
     threadId: string,
+    threadType: ThreadType,
     pending: Array<{ primary: string; idCandidates: Set<string>; done: boolean }>,
     byPrimary: Map<string, string>,
   ): void {
@@ -310,7 +313,7 @@ export class ZaloActionsService {
       return;
     }
     const m = raw as Record<string, unknown>;
-    if (m.type !== ThreadType.Group) {
+    if (m.type !== threadType) {
       return;
     }
     if (String(m.threadId ?? '') !== String(threadId)) {
@@ -346,10 +349,6 @@ export class ZaloActionsService {
     /** Echoes that arrived on WS during `sendMessage` before the merge wait began. */
     preSelfEchoes?: readonly unknown[],
   ): Promise<SendMessageResponse> {
-    if (threadType !== ThreadType.Group) {
-      return result;
-    }
-
     const bubbles = listZaloSendBubbleIds(result);
     const pending: Array<{
       primary: string;
@@ -399,6 +398,7 @@ export class ZaloActionsService {
         ZaloActionsService.tryMatchSelfEchoToPendingBubbles(
           raw,
           threadId,
+          threadType,
           pending,
           byPrimary,
         );
@@ -447,6 +447,7 @@ export class ZaloActionsService {
         ZaloActionsService.tryMatchSelfEchoToPendingBubbles(
           raw,
           threadId,
+          threadType,
           pending,
           byPrimary,
         );
